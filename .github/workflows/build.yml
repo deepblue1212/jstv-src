@@ -3,6 +3,7 @@ name: Build filtered source
 # ================= 改这里就能调整保留哪些源（改完提交即自动重建）=================
 env:
   UPSTREAM: "https://9280.kstore.vip/cat/index.js"
+  # 上游入口可能是猫爪引导壳：脚本会自动读取壳的远程配置/内置兜底，下载并校验真身后再过滤。
   # 订阅目录必须四件套齐全：index.js / index.js.md5 / index.config.js / index.config.js.md5
   # 缺 index.config.js 会被 App 判定为「下载失败」
   UPSTREAM_CONFIG: "https://9280.kstore.vip/cat/index.config.js"
@@ -31,7 +32,7 @@ jobs:
   build:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       - name: 拉取上游、套用白名单并自检
         run: |
@@ -64,17 +65,139 @@ jobs:
           // 但「X=await Y(Z);e.spiders=X,」这段赋值结构是稳定的。
           const ANCHOR = /([A-Za-z_$][\w$]*)\s*=\s*await\s+([A-Za-z_$][\w$]*)\(([A-Za-z_$][\w$]*)\)\s*;\s*(e\.spiders\s*=\s*\1\s*[,;])/;
 
+          const BROWSER_UA = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)';
+          const SHELL_UA = 'catpaw-shell/1.0';
+
+          async function fetchBytes(url, label, timeoutMs, userAgent) {
+            let res;
+            try {
+              res = await fetch(url, {
+                headers: { 'user-agent': userAgent || BROWSER_UA, 'accept-encoding': 'identity' },
+                redirect: 'follow',
+                signal: AbortSignal.timeout(timeoutMs || 60000),
+              });
+            } catch (e) {
+              throw new Error(label + '请求失败: ' + (e && e.cause && e.cause.message || e && e.message || e));
+            }
+            if (!res.ok) throw new Error(label + '返回 HTTP ' + res.status);
+            return Buffer.from(await res.arrayBuffer());
+          }
+
+          function normalizeBundleRef(value) {
+            if (!value || typeof value !== 'object') return null;
+            let parsed;
+            try { parsed = new URL(String(value.url || '')); } catch (_) { return null; }
+            if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
+            const md5 = String(value.md5 || '').trim().toLowerCase();
+            if (!/^[0-9a-f]{32}$/.test(md5)) return null;
+            let size = Number(value.size);
+            if (!Number.isSafeInteger(size) || size <= 0) size = 0;
+            return { url: parsed.toString(), md5, size };
+          }
+
+          // 猫爪壳的兜底配置是纯字面量对象；只做静态提取，不执行上游壳代码。
+          function readShellFallback(shell) {
+            const block = shell.match(/\bFALLBACK\s*=\s*\{([^{}]*)\}/);
+            if (!block) return null;
+            const body = block[1];
+            const pickText = (key) => {
+              const m = body.match(new RegExp("\\b" + key + "\\s*:\\s*['\"]([^'\"]+)['\"]"));
+              return m ? m[1] : '';
+            };
+            const pickNumber = (key) => {
+              const m = body.match(new RegExp("\\b" + key + "\\s*:\\s*(\\d+)"));
+              return m ? Number(m[1]) : 0;
+            };
+            return normalizeBundleRef({ url: pickText('url'), md5: pickText('md5'), size: pickNumber('size') });
+          }
+
+          async function fetchRealBundle(ref) {
+            const urls = [ref.url];
+            if (/^http:\/\//i.test(ref.url)) urls.push(ref.url.replace(/^http:\/\//i, 'https://'));
+            let lastError;
+            for (const url of urls) {
+              try {
+                console.log('下载真身: ' + url);
+                const buf = await fetchBytes(url, '真身', 120000, SHELL_UA);
+                if (ref.size && buf.length !== ref.size) throw new Error('大小不符（配置 ' + ref.size + ' 字节，实际 ' + buf.length + ' 字节）');
+                const actual = crypto.createHash('md5').update(buf).digest('hex');
+                if (actual !== ref.md5) throw new Error('MD5 不符（配置 ' + ref.md5 + '，实际 ' + actual + '）');
+                console.log('真身校验通过: ' + buf.length + ' 字节, MD5 ' + actual);
+                return buf.toString('utf8');
+              } catch (e) {
+                lastError = e;
+                console.warn('地址不可用: ' + (e && e.message || e));
+              }
+            }
+            throw lastError;
+          }
+
+          async function unwrapShell(shell) {
+            console.log('上游入口是猫爪引导壳，开始解析真身地址');
+            const candidates = [];
+            const seen = new Set();
+            const addCandidate = (ref, origin) => {
+              if (!ref) return;
+              const key = ref.url + '|' + ref.md5;
+              if (seen.has(key)) return;
+              seen.add(key);
+              candidates.push(Object.assign({ origin }, ref));
+            };
+
+            const cfgMatch = shell.match(/\bCONFIG_URL\s*=\s*(['"])([^'"]+)\1/);
+            if (cfgMatch) {
+              const cfgUrl = cfgMatch[2];
+              try {
+                console.log('读取壳远程配置: ' + cfgUrl);
+                const sep = cfgUrl.includes('?') ? '&' : '?';
+                const raw = await fetchBytes(cfgUrl + sep + '_=' + Date.now(), '壳远程配置', 20000, SHELL_UA);
+                const text = raw.toString('utf8').replace(/^\uFEFF/, '');
+                const parsed = JSON.parse(text);
+                const value = parsed && parsed.catpaw && typeof parsed.catpaw === 'object' ? parsed.catpaw : parsed;
+                const ref = normalizeBundleRef(value);
+                if (ref) addCandidate(ref, '远程配置');
+                else console.warn('远程配置缺少合法的 url/md5，将尝试壳内置兜底');
+              } catch (e) {
+                console.warn('读取壳远程配置失败: ' + (e && e.message || e) + '，将尝试壳内置兜底');
+              }
+            } else {
+              console.warn('壳中未找到 CONFIG_URL，将尝试壳内置兜底');
+            }
+
+            const fallback = readShellFallback(shell);
+            if (fallback) addCandidate(fallback, '壳内置兜底');
+            else console.warn('壳中未解析出 FALLBACK');
+
+            if (!candidates.length) throw new Error('上游是猫爪引导壳，但未能解析出真身 url/md5');
+            let lastError;
+            for (const ref of candidates) {
+              try {
+                console.log('尝试真身配置 [' + ref.origin + ']: size=' + (ref.size || '未知') + ', md5=' + ref.md5);
+                const text = await fetchRealBundle(ref);
+                if (text.length < 100000) throw new Error('真身内容异常，仅 ' + text.length + ' 字符');
+                console.log('真身来源: ' + ref.origin);
+                return text;
+              } catch (e) {
+                lastError = e;
+                console.warn(ref.origin + '的真身不可用: ' + (e && e.message || e));
+              }
+            }
+            throw new Error('引导壳指向的真身均不可用: ' + (lastError && lastError.message || lastError));
+          }
+
           (async () => {
             console.log('上游: ' + UPSTREAM);
             console.log('Node ' + process.version);
-            const res = await fetch(UPSTREAM, {
-              headers: { 'user-agent': 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)' },
-              redirect: 'follow',
-            });
-            if (!res.ok) throw new Error('上游返回 HTTP ' + res.status);
-            const src = await res.text();
+            const entry = await fetchBytes(UPSTREAM, '上游入口', 60000, BROWSER_UA);
+            let src = entry.toString('utf8');
+            console.log('上游入口大小: ' + entry.length + ' 字节 / ' + src.length + ' 字符');
+            if (!ANCHOR.test(src)) {
+              const looksLikeShell = /\bCONFIG_URL\s*=/.test(src) || /\bFALLBACK\s*=/.test(src);
+              if (!looksLikeShell) throw new Error('上游既不是可识别的真身，也不是猫爪引导壳，需人工核对');
+              src = await unwrapShell(src);
+            }
             if (src.length < 100000) throw new Error('上游内容异常，仅 ' + src.length + ' 字符');
-            console.log('上游大小: ' + src.length + ' 字符');
+            console.log('待处理真身大小: ' + src.length + ' 字符');
 
             const hit = src.match(ANCHOR);
             if (!hit) {
